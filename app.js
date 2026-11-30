@@ -1064,7 +1064,7 @@
   function registerBookFloatComponent() {
     if (!window.AFRAME || AFRAME.components['book-float']) return;
     AFRAME.registerComponent('book-float', {
-      tick: function (time) {
+      tick: function (time, timeDelta) {
         var rec = this.el.floatRec;
         if (!rec) return;
         var dur = 1500 + (rec.i * 173) % 600;      // cada llibre al seu ritme
@@ -1077,7 +1077,11 @@
         var size = 1 - 0.28 * lift;
         rec.shadow.visible = obj.visible;          // s'amaga mentre el llibre està obert
         rec.shadow.scale.set(rec.w * 1.35 * size, 8 * size, 1);
-        rec.shadow.material.opacity = SHADOW_OPACITY * (1 - 0.4 * lift);
+        // En tornar el llibre, l'ombra i el punt d'estat apareixen a poc a poc
+        if (rec.appear === undefined) rec.appear = 1;
+        rec.appear = obj.visible ? Math.min(1, rec.appear + (timeDelta || 16) / 350) : 0;
+        rec.shadow.material.opacity = SHADOW_OPACITY * (1 - 0.4 * lift) * rec.appear;
+        if (rec.badge && rec.badge.object3D) rec.badge.object3D.scale.setScalar(Math.max(rec.appear, 0.001));
       }
     });
   }
@@ -1156,7 +1160,6 @@
   var viewerEl = null;
   var shownId = null;
   var closingBook = false;
-  var viewerStartScale = 1;
 
   function clearViewerImmediate() {
     if (viewerEl && viewerEl.parentNode) viewerEl.parentNode.removeChild(viewerEl);
@@ -1166,69 +1169,117 @@
     closingBook = false;
   }
 
+  var OPEN_MS = 900;
+  var CLOSE_MS = 800;
+
+  // Posició, gir i mida ACTUALS del llibre de la balda, vistos des de la càmera
   function getShelfTransformInCamera(rec, camEl) {
     var THREE = AFRAME.THREE;
-    var p = new THREE.Vector3();
-    var ws = new THREE.Vector3();
+    var out = { pos: new THREE.Vector3(), quat: new THREE.Quaternion(), scale: new THREE.Vector3() };
     rec.g.object3D.updateWorldMatrix(true, false);
-    rec.g.object3D.getWorldPosition(p);
-    rec.g.object3D.getWorldScale(ws);
     camEl.object3D.updateWorldMatrix(true, false);
-    camEl.object3D.worldToLocal(p);
-    return { pos: p, worldScaleY: ws.y || U };
+    new THREE.Matrix4().copy(camEl.object3D.matrixWorld).invert()
+      .multiply(rec.g.object3D.matrixWorld)
+      .decompose(out.pos, out.quat, out.scale);
+    return out;
+  }
+
+  function easeInOut(t) { // quíntica: arrenca i frena sense cops
+    return t * t * t * (t * (t * 6 - 15) + 10);
+  }
+
+  // Un sol component mou el llibre obert, fotograma a fotograma, sense salts entre fases
+  function registerViewerMotionComponent() {
+    if (!window.AFRAME || AFRAME.components['viewer-motion']) return;
+    var THREE = AFRAME.THREE;
+    var spin = new THREE.Quaternion();
+    var euler = new THREE.Euler();
+    var yAxis = new THREE.Vector3(0, 1, 0);
+
+    AFRAME.registerComponent('viewer-motion', {
+      tick: function (time, timeDelta) {
+        var m = this.el.motion;
+        if (!m || viewerEl !== this.el) return;
+        var obj = this.el.object3D;
+        var dt = Math.min(timeDelta || 16, 34); // una estrebada no se salta l'animació
+
+        if (m.phase === 'wait') {
+          // No amaguem el llibre de la balda fins que la còpia està construïda
+          m.t += dt;
+          var ready = Array.prototype.every.call(this.el.children, function (ch) { return ch.hasLoaded; });
+          if (!ready && m.t < 400) return;
+          m.phase = 'open';
+          m.t = 0;
+          dt = 0;
+          obj.visible = true;
+          m.rec.g.setAttribute('visible', false);
+        }
+        m.t += dt;
+
+        if (m.phase === 'idle') {
+          var sec = m.t / 1000;
+          var ramp = easeInOut(Math.min(1, sec / 1.2));
+          obj.position.copy(m.endPos);
+          obj.position.y += m.bob * (1 - Math.cos(sec * 1.5));
+          euler.set(m.endEuler.x, m.endEuler.y + 0.14 * ramp * Math.sin(sec), 0);
+          obj.quaternion.setFromEuler(euler);
+          return;
+        }
+
+        var opening = m.phase === 'open';
+        var p = Math.min(1, m.t / (opening ? OPEN_MS : CLOSE_MS));
+        var e = easeInOut(p);
+        var shelf = getShelfTransformInCamera(m.rec, m.camEl); // destí viu: el llibre flota
+        var s = m.rec.h * shelf.scale.y / m.viewH;
+        var shelfScale = new THREE.Vector3(s, s, s * m.depthRatio);
+
+        if (opening) {
+          obj.position.lerpVectors(shelf.pos, m.endPos, e);
+          obj.scale.lerpVectors(shelfScale, m.endScale, e);
+          obj.quaternion.slerpQuaternions(shelf.quat, m.endQuat, e);
+        } else {
+          obj.position.lerpVectors(m.fromPos, shelf.pos, e);
+          obj.scale.lerpVectors(m.fromScale, shelfScale, e);
+          obj.quaternion.slerpQuaternions(m.fromQuat, shelf.quat, e);
+        }
+        // Una volta sencera: comença i acaba exactament a l'orientació correcta
+        obj.quaternion.multiply(spin.setFromAxisAngle(yAxis, e * Math.PI * 2));
+
+        if (p < 1) return;
+        if (opening) {
+          m.phase = 'idle';
+          m.t = 0;
+        } else {
+          clearViewerImmediate();
+        }
+      }
+    });
   }
 
   function flyBackViewer() {
     if (!viewerEl || !shownId || closingBook) return;
-    var id = shownId;
-    var rec = bookEls[id];
-    var camEl = document.querySelector('a-camera');
-    if (!rec || !camEl) { clearViewerImmediate(); return; }
-
+    var m = viewerEl.motion;
+    if (!m || m.phase === 'wait') { clearViewerImmediate(); return; }
     closingBook = true;
-    var v = viewerEl;
-    v.removeAttribute('animation__bob');
-    v.removeAttribute('animation__bobrot');
-    v.removeAttribute('animation__fly');
-    v.removeAttribute('animation__grow');
-    v.removeAttribute('animation__spin');
-
-    var shelf = getShelfTransformInCamera(rec, camEl);
-    var targetPos = shelf.pos;
-    var s0 = viewerStartScale;
-    var curPos = v.object3D.position;
-    var curScale = v.object3D.scale;
-    var dur = 620;
-
-    v.setAttribute('animation__backpos',
-      'property: position; from: ' + curPos.x + ' ' + curPos.y + ' ' + curPos.z +
-      '; to: ' + targetPos.x + ' ' + targetPos.y + ' ' + targetPos.z +
-      '; dur: ' + dur + '; easing: easeInOutCubic');
-    v.setAttribute('animation__backscale',
-      'property: scale; from: ' + curScale.x + ' ' + curScale.y + ' ' + curScale.z +
-      '; to: ' + s0 + ' ' + s0 + ' ' + s0 +
-      '; dur: ' + dur + '; easing: easeInOutCubic');
-    v.setAttribute('animation__backrot',
-      'property: rotation; to: 0 360 0; dur: ' + dur + '; easing: easeInOutCubic');
-
-    v.addEventListener('animationcomplete__backpos', function () {
-      if (viewerEl === v) clearViewerImmediate();
-    }, { once: true });
+    m.fromPos.copy(viewerEl.object3D.position);
+    m.fromQuat.copy(viewerEl.object3D.quaternion);
+    m.fromScale.copy(viewerEl.object3D.scale);
+    m.phase = 'close';
+    m.t = 0;
   }
 
   function showViewer(id) {
     clearViewerImmediate();
+    registerViewerMotionComponent();
+    var THREE = AFRAME.THREE;
     var rec = bookEls[id];
     var b = BOOKS.filter(function (x) { return x.id === id; })[0];
     var camEl = document.querySelector('a-camera');
     if (!rec || !camEl) return;
 
-    var shelf = getShelfTransformInCamera(rec, camEl);
-    var p = shelf.pos;
+    var p = getShelfTransformInCamera(rec, camEl).pos;
 
     var VH = 0.62, VW = VH * (rec.w / rec.h), D = VH * 0.085;
-    var s0 = (rec.h * shelf.worldScaleY) / VH;
-    viewerStartScale = s0;
 
     var camObj = camEl.getObject3D('camera');
     var dist = Math.max(Math.abs(p.z), 1.5);
@@ -1236,20 +1287,12 @@
     var projY = camObj && camObj.projectionMatrix && camObj.projectionMatrix.elements && camObj.projectionMatrix.elements[5];
     var tanHalfFov = (projY && projY > 0.1)
       ? (1 / projY)
-      : Math.tan(AFRAME.THREE.MathUtils.degToRad((camObj && camObj.fov) ? camObj.fov : 65) / 2);
+      : Math.tan(THREE.MathUtils.degToRad((camObj && camObj.fov) ? camObj.fov : 65) / 2);
     var visibleHeight = 2 * targetDist * tanHalfFov;
-    var desiredHeight = visibleHeight * 0.36;
-    var targetScale = desiredHeight / VH;
-    var targetY = visibleHeight * 0.14;
-    var targetZ = -targetDist;
+    var targetScale = visibleHeight * 0.36 / VH;
 
-    var v = el('a-entity', {
-      position: p.x + ' ' + p.y + ' ' + p.z,
-      scale: s0 + ' ' + s0 + ' ' + s0
-    }, camEl);
-
-    v.object3D.position.set(p.x, p.y, p.z);
-    v.object3D.scale.set(s0, s0, s0);
+    var v = el('a-entity', {}, camEl);
+    v.object3D.visible = false;
 
     buildBookMesh(v, b, VW, VH, D, false, rec.coverImg);
 
@@ -1261,30 +1304,19 @@
       }, v);
     }
 
-    var dur = 850;
-    v.setAttribute('animation__fly',
-      'property: position; from: ' + p.x + ' ' + p.y + ' ' + p.z +
-      '; to: 0 ' + targetY + ' ' + targetZ +
-      '; dur: ' + dur + '; easing: easeOutCubic');
-    v.setAttribute('animation__grow',
-      'property: scale; from: ' + s0 + ' ' + s0 + ' ' + s0 +
-      '; to: ' + targetScale + ' ' + targetScale + ' ' + targetScale +
-      '; dur: ' + dur + '; easing: easeOutBack');
-    v.setAttribute('animation__spin',
-      'property: rotation; from: 6 -340 -4; to: 2 -6 0; dur: ' + dur + '; easing: easeOutCubic');
+    var endEuler = new THREE.Euler(THREE.MathUtils.degToRad(2), THREE.MathUtils.degToRad(-6), 0);
+    v.motion = {
+      phase: 'wait', t: 0, rec: rec, camEl: camEl, viewH: VH,
+      depthRatio: (rec.d / rec.h) / (D / VH), // mateix gruix que a la balda
+      endPos: new THREE.Vector3(0, visibleHeight * 0.14, -targetDist),
+      endScale: new THREE.Vector3(targetScale, targetScale, targetScale),
+      endEuler: endEuler,
+      endQuat: new THREE.Quaternion().setFromEuler(endEuler),
+      bob: visibleHeight * 0.009,
+      fromPos: new THREE.Vector3(), fromQuat: new THREE.Quaternion(), fromScale: new THREE.Vector3()
+    };
+    v.setAttribute('viewer-motion', '');
 
-    var bobTop = targetY + visibleHeight * 0.018;
-    v.addEventListener('animationcomplete__fly', function () {
-      if (closingBook || viewerEl !== v) return;
-      v.setAttribute('animation__bob',
-        'property: position; from: 0 ' + targetY + ' ' + targetZ +
-        '; to: 0 ' + bobTop + ' ' + targetZ +
-        '; dir: alternate; loop: true; dur: 2100; easing: easeInOutSine');
-      v.setAttribute('animation__bobrot',
-        'property: rotation; from: 2 -8 -1.5; to: -1 8 1.5; dir: alternate; loop: true; dur: 3200; easing: easeInOutSine');
-    }, { once: true });
-
-    rec.g.setAttribute('visible', false);
     viewerEl = v;
     shownId = id;
   }
