@@ -1029,16 +1029,67 @@
     }
   }
 
+  // ------------------------------------------------------------------
+  //  LLIBRES FLOTANT amb ombra a sota
+  // ------------------------------------------------------------------
+  var FLOAT_CM = 2.0;          // quant puja (més de 2 pot tocar el prestatge de dalt)
+  var FLOAT_TILT_DEG = 10;     // balanceig a cada costat
+  var SHADOW_OPACITY = 0.85;   // foscor de l'ombra amb el llibre a baix
+  var shadowTex = null;
+
+  function makeShadow(parent) {
+    var THREE = AFRAME.THREE;
+    if (!shadowTex) {
+      var cv = document.createElement('canvas');
+      cv.width = cv.height = 128;
+      var ctx = cv.getContext('2d');
+      var g = ctx.createRadialGradient(64, 64, 0, 64, 64, 64);
+      g.addColorStop(0, 'rgba(0,0,0,1)');
+      g.addColorStop(0.5, 'rgba(0,0,0,0.85)');
+      g.addColorStop(1, 'rgba(0,0,0,0)');
+      ctx.fillStyle = g;
+      ctx.fillRect(0, 0, 128, 128);
+      shadowTex = new THREE.CanvasTexture(cv);
+    }
+    var mesh = new THREE.Mesh(
+      new THREE.PlaneGeometry(1, 1),
+      new THREE.MeshBasicMaterial({ map: shadowTex, transparent: true, depthWrite: false })
+    );
+    // Una mica inclinada cap a l'usuari perquè es vegi també als prestatges alts
+    mesh.rotation.x = -72 * Math.PI / 180;
+    parent.object3D.add(mesh);
+    return mesh;
+  }
+
+  function registerBookFloatComponent() {
+    if (!window.AFRAME || AFRAME.components['book-float']) return;
+    AFRAME.registerComponent('book-float', {
+      tick: function (time) {
+        var rec = this.el.floatRec;
+        if (!rec) return;
+        var dur = 1500 + (rec.i * 173) % 600;      // cada llibre al seu ritme
+        var phase = time / dur * Math.PI + rec.i * 1.7;
+        var lift = (1 - Math.cos(phase)) / 2;      // 0 = a baix, 1 = a dalt
+        var obj = this.el.object3D;
+        obj.position.set(rec.x, rec.yBottom + rec.h / 2 + FLOAT_CM * lift, rec.z + 0.6 * lift);
+        obj.rotation.set(0, FLOAT_TILT_DEG * Math.PI / 180 * Math.sin(phase * 0.7), 0);
+
+        var size = 1 - 0.28 * lift;
+        rec.shadow.visible = obj.visible;          // s'amaga mentre el llibre està obert
+        rec.shadow.scale.set(rec.w * 1.35 * size, 8 * size, 1);
+        rec.shadow.material.opacity = SHADOW_OPACITY * (1 - 0.4 * lift);
+      }
+    });
+  }
+
   function startIdleFloat(rec) {
-    var y = rec.yBottom + rec.h / 2;
-    rec.g.setAttribute('position', rec.x + ' ' + y + ' ' + rec.z);
-    rec.g.setAttribute('animation__float',
-      'property: position; from: ' + rec.x + ' ' + y + ' ' + rec.z +
-      '; to: ' + rec.x + ' ' + (y + 1.1) + ' ' + (rec.z + 0.6) +
-      '; dir: alternate; loop: true; easing: easeInOutSine; dur: ' + (1800 + (rec.i * 173) % 700));
-    rec.g.setAttribute('animation__tilt',
-      'property: rotation; from: 0 -3 0; to: 0 3 0; dir: alternate; loop: true; easing: easeInOutSine; dur: ' +
-      (2400 + (rec.i * 211) % 800));
+    registerBookFloatComponent();
+    // yBottom és 1 cm per sobre del prestatge
+    if (!rec.shadow) rec.shadow = makeShadow(rec.group);
+    rec.shadow.position.set(rec.x, rec.yBottom + 0.25, rec.z + 0.8);
+    rec.g.floatRec = rec;
+    rec.g.setAttribute('position', rec.x + ' ' + (rec.yBottom + rec.h / 2) + ' ' + rec.z);
+    rec.g.setAttribute('book-float', '');
   }
 
   function addBook(group, b, i, x, y, z, bw, bh, bd, maxW) {
@@ -1059,7 +1110,7 @@
     }, g);
 
     var rec = {
-      g: g, parts: parts, cover: parts.front, label: label, badge: badge,
+      g: g, group: group, parts: parts, cover: parts.front, label: label, badge: badge,
       coverImg: null,
       w: bw, h: bh, d: bd, maxH: bh, maxW: maxW,
       x: x, z: z, yBottom: y - bh / 2, i: i
