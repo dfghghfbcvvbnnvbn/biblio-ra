@@ -736,10 +736,91 @@
   }
 
   // ------------------------------------------------------------------
+  //  LLIBRE OBERT: fons enfosquit amb fade i llibre sempre per sobre
+  // ------------------------------------------------------------------
+  var DIM_OPACITY = 0.3;      // 30% de foscor sobre càmera i armari
+  var DIM_FADE_MS = 400;
+  var DIM_ORDER = 900;        // ordre de dibuix: fons fosc i, després, el llibre
+
+  function registerBookOverlayComponent() {
+    if (!window.AFRAME || AFRAME.components['book-overlay']) return;
+    var THREE = AFRAME.THREE;
+
+    AFRAME.registerComponent('book-overlay', {
+      init: function () {
+        var self = this;
+        this.progress = 0;
+        this.copies = new Map(); // material original -> còpia per al llibre obert
+        this.owner = null;
+
+        var mat = new THREE.ShaderMaterial({
+          uniforms: { opacity: { value: 0 } },
+          vertexShader: 'void main() { gl_Position = vec4(position.xy, 0.0, 1.0); }',
+          fragmentShader: 'uniform float opacity; void main() { gl_FragColor = vec4(0.0, 0.0, 0.0, opacity); }',
+          transparent: true,
+          depthTest: false,
+          depthWrite: false
+        });
+        this.mesh = new THREE.Mesh(new THREE.PlaneGeometry(2, 2), mat);
+        this.mesh.frustumCulled = false;
+        this.mesh.renderOrder = DIM_ORDER;
+        this.mesh.visible = false;
+        // Esborrem la profunditat just abans del llibre: l'armari ja no el pot tapar
+        this.mesh.onAfterRender = function (renderer) {
+          if (self.owner) renderer.clearDepth();
+        };
+        this.el.setObject3D('mesh', this.mesh);
+        this.el.sceneEl.renderer.sortObjects = true;
+      },
+      bringToFront: function (root) {
+        var copies = this.copies;
+        function onTop(m) {
+          // El text ja té material propi i transparent
+          if (m.isShaderMaterial || m.userData.onTop) return m;
+          var copy = copies.get(m);
+          if (!copy) {
+            copy = m.clone();
+            copy.transparent = true;
+            copy.opacity = 1;
+            copy.userData.onTop = true;
+            copies.set(m, copy);
+          }
+          return copy;
+        }
+        root.traverse(function (o) {
+          if (!o.isMesh) return;
+          var isText = !Array.isArray(o.material) && o.material.isShaderMaterial;
+          o.renderOrder = DIM_ORDER + (isText ? 2 : 1);
+          o.material = Array.isArray(o.material) ? o.material.map(onTop) : onTop(o.material);
+        });
+      },
+      tick: function (time, timeDelta) {
+        var current = viewerEl;
+        if (this.owner !== current) {
+          this.copies.forEach(function (m) { m.dispose(); });
+          this.copies.clear();
+          this.owner = current;
+        }
+        if (current) this.bringToFront(current.object3D);
+
+        var target = (current && !closingBook) ? 1 : 0;
+        var step = Math.min(timeDelta || 16, 100) / DIM_FADE_MS;
+        this.progress = target > this.progress
+          ? Math.min(target, this.progress + step)
+          : Math.max(target, this.progress - step);
+        var t = this.progress;
+        this.mesh.material.uniforms.opacity.value = DIM_OPACITY * t * t * (3 - 2 * t);
+        this.mesh.visible = !!current || t > 0;
+      }
+    });
+  }
+
+  // ------------------------------------------------------------------
   //  ESCENA
   // ------------------------------------------------------------------
   function buildScene() {
     registerStickyTargetComponent();
+    registerBookOverlayComponent();
 
     var arAttr = DEMO ? '' :
       'mindar-image="imageTargetSrc: ' + CFG.targetFile +
@@ -758,6 +839,7 @@
         '<a-entity light="type: directional; intensity: 0.95" position="1 2 3"></a-entity>' +
         anchorHtml +
         '<a-entity id="root" ' + rootAttr + '></a-entity>' +
+        '<a-entity book-overlay></a-entity>' +
       '</a-scene>');
 
     sceneEl = $('scene');
