@@ -19,12 +19,13 @@
   var doors = [];
   var currentId = null;
   var doorsOpen = false;
-  var sceneEl, rootEl;
+  // anchorEl: marcador de MindAR (només es llegeix). rootEl: on penja l'armari.
+  var sceneEl, rootEl, anchorEl;
 
-  // Estat d'ancoratge en RA sobre el mateix #root de MindAR:
+  // Estat d'ancoratge en RA (l'armari és a #root; el marcador de MindAR a #anchor):
   // 'scanning' -> buscant cartell
   // 'settling' -> armari visible, suavitzant i comprovant que surti sencer
-  // 'locked'   -> matriu congelada en 3D (quiet, sense tremolor i no desapareix en apropar-se)
+  // 'locked'   -> s'ignora el marcador; només es compensa el gir del mòbil amb els sensors
   var anchorState = DEMO ? 'locked' : 'scanning';
   var targetCurrentlyVisible = false;
   var goodFrameStreakMs = 0;
@@ -97,6 +98,7 @@
       closePanel();
       closeDoors();
       if (comp) comp.resetLock();
+      if (rootEl) rootEl.object3D.visible = false;
       updateGuideVisual(false, false);
       if (dot) { dot.classList.remove('locked'); dot.classList.remove('warn'); }
       if (txt) txt.textContent = "Apunta la càmera al cartell de l'armari";
@@ -115,10 +117,13 @@
       if (lockBtn) lockBtn.classList.remove('hidden');
       if (rescanBtn) rescanBtn.classList.add('hidden');
     } else if (next === 'locked') {
-      if (comp) comp.lockCurrentPose();
       updateGuideVisual(false, true);
       if (dot) { dot.classList.remove('warn'); dot.classList.add('locked'); }
-      if (txt) txt.textContent = "Armari fixat · Toca un llibre";
+      if (txt) {
+        txt.textContent = deviceRot.active
+          ? "Armari fixat · Toca un llibre"
+          : "Fixat sense sensor de moviment · Toca un llibre";
+      }
       if (lockBtn) lockBtn.classList.add('hidden');
       if (rescanBtn) rescanBtn.classList.remove('hidden');
       openDoors();
@@ -447,72 +452,59 @@
   }
 
   // ------------------------------------------------------------------
-  //  GRAVETAT / INCLINACIÓ VERTICAL SENSE SINGULARITATS (ZERO GIMBAL LOCK)
+  //  ORIENTACIÓ DEL MÒBIL (deviceorientation: mateix criteri a iOS i Android)
   // ------------------------------------------------------------------
-  var devicePitch = {
+  var deviceRot = {
     active: false,
-    rad: 0,
-    smoothRad: 0,
-    listening: false
+    listening: false,
+    alpha: 0,
+    beta: 0,
+    gamma: 0
   };
 
-  function startDeviceGyroListener() {
-    if (devicePitch.listening) return;
-    devicePitch.listening = true;
-
-    // 1. Preferim l'acceleròmetre de gravetat (devicemotion):
-    //    atan2(-gz, -gy) dona l'angle exacte d'inclinació cap a terra sense cap bloqueig a 90° ni brúixola!
-    window.addEventListener('devicemotion', function (ev) {
-      var g = ev && ev.accelerationIncludingGravity;
-      if (!g || typeof g.y !== 'number' || typeof g.z !== 'number') return;
-      var mag = Math.hypot(g.x || 0, g.y, g.z);
-      if (mag < 3) return;
-      // Quan el mòbil està dret en vertical: gy ≈ -9.8, gz ≈ 0 -> pitch = 0 rad
-      // Quan inclines el mòbil cap avall (mirant prestatges de baix): gz < 0 -> pitch > 0
-      var p = Math.atan2(-g.z, -g.y);
-      p = Math.max(-1.35, Math.min(1.35, p));
-      if (!devicePitch.active) {
-        devicePitch.rad = p;
-        devicePitch.smoothRad = p;
-        devicePitch.active = true;
-      } else {
-        devicePitch.rad = p;
-      }
-    }, true);
-
-    // 2. Fallback suau si devicemotion no està disponible (sense YXZ gimbal lock)
+  function startOrientationListener() {
+    if (deviceRot.listening) return;
+    deviceRot.listening = true;
     window.addEventListener('deviceorientation', function (ev) {
-      if (devicePitch.active) return;
-      if (!ev || typeof ev.beta !== 'number') return;
-      // beta = 90° en vertical -> (90 - beta) en radians
-      var p = ((90 - ev.beta) * Math.PI) / 180;
-      p = Math.max(-1.35, Math.min(1.35, p));
-      devicePitch.rad = p;
-      devicePitch.smoothRad = p;
-      devicePitch.active = true;
+      if (!ev || typeof ev.alpha !== 'number' || typeof ev.beta !== 'number' ||
+          typeof ev.gamma !== 'number') return;
+      deviceRot.alpha = ev.alpha;
+      deviceRot.beta = ev.beta;
+      deviceRot.gamma = ev.gamma;
+      deviceRot.active = true;
     }, true);
   }
 
-  function requestGyroPermissionIfNeeded() {
-    startDeviceGyroListener();
+  // S'ha de cridar directament des d'un clic (requisit d'iOS)
+  function requestSensorPermissionIfNeeded() {
+    startOrientationListener();
+    function denied() {
+      toast("Sense permís de moviment: l'armari no es podrà quedar quiet en girar el mòbil.");
+    }
     try {
-      if (typeof DeviceMotionEvent !== 'undefined' &&
-          typeof DeviceMotionEvent.requestPermission === 'function') {
-        DeviceMotionEvent.requestPermission().then(function (state) {
-          if (state === 'granted') startDeviceGyroListener();
-        }).catch(function () {});
-      }
       if (typeof DeviceOrientationEvent !== 'undefined' &&
           typeof DeviceOrientationEvent.requestPermission === 'function') {
         DeviceOrientationEvent.requestPermission().then(function (state) {
-          if (state === 'granted') startDeviceGyroListener();
-        }).catch(function () {});
+          if (state !== 'granted') denied();
+        }).catch(denied);
       }
-    } catch (e) {}
+    } catch (e) {
+      denied();
+    }
+  }
+
+  function screenAngleDeg() {
+    if (window.screen && screen.orientation && typeof screen.orientation.angle === 'number') {
+      return screen.orientation.angle;
+    }
+    return typeof window.orientation === 'number' ? window.orientation : 0;
   }
 
   // ------------------------------------------------------------------
-  //  COMPONENT 6DoF VERTICAL BLINDAT (SENSE TORSIONS NI FLIPS DE PERSPECTIVA)
+  //  COMPONENT D'ANCORATGE
+  //  La posició de l'armari es guarda en coordenades "del món" (segons el sensor),
+  //  i a cada fotograma es torna a passar a coordenades de càmera.
+  //  Només compensa girs del mòbil, NO desplaçaments caminant.
   // ------------------------------------------------------------------
   function registerStickyTargetComponent() {
     if (!window.AFRAME || AFRAME.components['sticky-target']) return;
@@ -520,14 +512,23 @@
     var tmpPos = new THREE.Vector3();
     var tmpQuat = new THREE.Quaternion();
     var tmpScale = new THREE.Vector3();
-    var fwdVec = new THREE.Vector3();
-    var xAxis = new THREE.Vector3(1, 0, 0);
-    var yAxis = new THREE.Vector3(0, 1, 0);
-    var pitchQuat = new THREE.Quaternion();
-    var yawQuat = new THREE.Quaternion();
     var normalVec = new THREE.Vector3();
     var toCamVec = new THREE.Vector3();
     var cornerVec = new THREE.Vector3();
+    var upVec = new THREE.Vector3();
+    var fwdVec = new THREE.Vector3();
+    var rightVec = new THREE.Vector3();
+    var basis = new THREE.Matrix4();
+    var euler = new THREE.Euler();
+    var rawDevQuat = new THREE.Quaternion();
+    var invDevQuat = new THREE.Quaternion();
+    var screenQuat = new THREE.Quaternion();
+    var backCamQuat = new THREE.Quaternion(-Math.SQRT1_2, 0, 0, Math.SQRT1_2); // -90° en X
+    var zAxis = new THREE.Vector3(0, 0, 1);
+
+    // Llindars de suavitzat (ajustables)
+    var DEAD_POS = 0.004;                       // fracció de la distància (2 m -> 8 mm)
+    var DEAD_ANG = THREE.MathUtils.degToRad(0.7);
 
     var c = CFG.cabinet;
     var x0 = -CFG.sheet.fromLeftCm * U;
@@ -546,28 +547,6 @@
       new THREE.Vector3(x0, y1, z1),
       new THREE.Vector3(x1, y1, z1)
     ];
-
-    // Reconstrueix una orientació 100% VERTICAL i RECTILÍNIA:
-    // Elimina el "roll" lateral i els salts de perspectiva de MindAR que fan que l'armari "es posi raro"
-    function buildUprightQuaternion(rawQuat, outQuat, fallbackYaw) {
-      fwdVec.set(0, 0, 1).applyQuaternion(rawQuat);
-      var horizLen = Math.hypot(fwdVec.x, fwdVec.z);
-      var yaw = fallbackYaw || 0;
-      // Si el vector frontal té prou component horitzontal, extraiem només el gir horitzontal (Yaw)
-      if (horizLen > 0.25) {
-        var rawYaw = Math.atan2(fwdVec.x, fwdVec.z);
-        // Limitem el gir horitzontal a ±38° per evitar els flips de 180° típics de marcadors plans
-        var maxYaw = THREE.MathUtils.degToRad(38);
-        if (Math.abs(rawYaw) <= THREE.MathUtils.degToRad(75)) {
-          yaw = Math.max(-maxYaw, Math.min(maxYaw, rawYaw));
-        }
-      }
-      var pitch = devicePitch.active ? devicePitch.smoothRad : 0;
-      pitchQuat.setFromAxisAngle(xAxis, pitch);
-      yawQuat.setFromAxisAngle(yAxis, yaw);
-      outQuat.copy(pitchQuat).multiply(yawQuat);
-      return yaw;
-    }
 
     function evaluateFraming(rootObj) {
       var camEl = document.querySelector('a-camera');
@@ -614,165 +593,143 @@
       return { ok: true, msg: "Armari sencer · Prem Fixar ara" };
     }
 
+    // Armari vertical: "amunt" ve de la gravetat i "endavant" de la normal del cartell.
+    // outQuat entra amb la rotació del marcador i surt corregit (coordenades de càmera).
+    function makeUpright(camPos, outQuat, devQuat) {
+      upVec.set(0, 1, 0).applyQuaternion(invDevQuat.copy(devQuat).invert());
+      fwdVec.set(0, 0, 1).applyQuaternion(outQuat);
+      fwdVec.addScaledVector(upVec, -fwdVec.dot(upVec));
+      if (fwdVec.lengthSq() < 0.06) {
+        // Normal gairebé vertical (lectura dolenta): mirem cap a la càmera
+        fwdVec.copy(camPos).negate();
+        fwdVec.addScaledVector(upVec, -fwdVec.dot(upVec));
+        if (fwdVec.lengthSq() < 1e-6) return;
+      }
+      fwdVec.normalize();
+      rightVec.crossVectors(upVec, fwdVec).normalize();
+      basis.makeBasis(rightVec, upVec, fwdVec);
+      outQuat.setFromRotationMatrix(basis);
+    }
+
     AFRAME.registerComponent('sticky-target', {
       init: function () {
-        this.hasPose = false;
-        this.smoothPos = new THREE.Vector3();
-        this.smoothQuat = new THREE.Quaternion();
-        this.smoothScale = new THREE.Vector3(1, 1, 1);
-        this.smoothYaw = 0;
-
-        // Referència per quan el cartell surt de pantalla (ex. t'ajups molt a prop dels llibres de baix)
-        this.lostRefPos = new THREE.Vector3();
-        this.lostRefYaw = 0;
-        this.lostRefPitch = 0;
-        this.hasLostRef = false;
-
-        this.lastHintMsg = '';
+        this.worldPos = new THREE.Vector3();
+        this.worldQuat = new THREE.Quaternion();
+        this.scale = new THREE.Vector3(1, 1, 1);
+        this.devQuat = new THREE.Quaternion();
+        this.lastRaw = new Float32Array(16);
+        if (!DEMO) {
+          this.el.object3D.matrixAutoUpdate = false;
+          this.el.object3D.visible = false;
+        }
+        this.resetLock();
       },
       resetLock: function () {
         this.hasPose = false;
-        this.hasLostRef = false;
-        this.smoothYaw = 0;
+        this.lastSampleMs = 0;
         this.lastHintMsg = '';
+        this.lastRaw.fill(0);
       },
-      applyMatrix: function (obj) {
-        obj.matrix.compose(this.smoothPos, this.smoothQuat, this.smoothScale);
-        obj.matrixWorld.copy(obj.matrix);
-        obj.visible = true;
+      updateDeviceQuat: function (dt) {
+        if (!deviceRot.active) {
+          this.devQuat.identity();
+          this.devReady = false;
+          return;
+        }
+        var d = THREE.MathUtils.degToRad;
+        euler.set(d(deviceRot.beta), d(deviceRot.alpha), -d(deviceRot.gamma), 'YXZ');
+        rawDevQuat.setFromEuler(euler)
+          .multiply(backCamQuat)
+          .multiply(screenQuat.setFromAxisAngle(zAxis, -d(screenAngleDeg())));
+        if (!this.devReady) {
+          // Primera lectura del sensor: la pose guardada passa a coordenades del món
+          if (this.hasPose) {
+            this.worldPos.applyQuaternion(rawDevQuat);
+            this.worldQuat.premultiply(rawDevQuat);
+          }
+          this.devQuat.copy(rawDevQuat);
+          this.devReady = true;
+        } else {
+          this.devQuat.slerp(rawDevQuat, 1 - Math.exp(-25 * dt));
+        }
       },
-      saveLostReference: function () {
-        this.lostRefPos.copy(this.smoothPos);
-        this.lostRefYaw = this.smoothYaw;
-        this.lostRefPitch = devicePitch.active ? devicePitch.smoothRad : 0;
-        this.hasLostRef = true;
-      },
-      lockCurrentPose: function () {
-        var obj = this.el.object3D;
-        if (!this.hasPose && obj.visible) {
-          obj.matrix.decompose(this.smoothPos, tmpQuat, this.smoothScale);
-          this.smoothYaw = buildUprightQuaternion(tmpQuat, this.smoothQuat, 0);
+      // Incorpora una lectura NOVA del marcador (cada lectura es filtra un sol cop)
+      readMarker: function (now) {
+        var anchor = anchorEl && anchorEl.object3D;
+        if (!targetCurrentlyVisible || !anchor || !anchor.visible) return;
+        var m = anchor.matrix.elements;
+        var isNew = false;
+        for (var i = 0; i < 16; i++) {
+          if (Math.fround(m[i]) !== this.lastRaw[i]) { isNew = true; break; }
+        }
+        if (!isNew) return;
+        this.lastRaw.set(m);
+
+        anchor.matrix.decompose(tmpPos, tmpQuat, tmpScale);
+        if (!(Math.abs(tmpScale.x) > 1e-6) || !(tmpPos.lengthSq() > 0)) return;
+
+        if (deviceRot.active) makeUpright(tmpPos, tmpQuat, this.devQuat);
+        tmpPos.applyQuaternion(this.devQuat);
+        tmpQuat.premultiply(this.devQuat);
+
+        var dt = Math.min((now - this.lastSampleMs) / 1000, 0.1);
+        this.lastSampleMs = now;
+
+        if (!this.hasPose) {
+          this.worldPos.copy(tmpPos);
+          this.worldQuat.copy(tmpQuat);
+          this.scale.copy(tmpScale);
           this.hasPose = true;
-        }
-        if (!this.hasPose) return;
-        this.saveLostReference();
-        this.applyMatrix(obj);
-      },
-      updateUpright6DoF: function (dt, isLocked) {
-        var obj = this.el.object3D;
-
-        if (devicePitch.active) {
-          var pAlpha = 1 - Math.exp(-14 * dt);
-          devicePitch.smoothRad += (devicePitch.rad - devicePitch.smoothRad) * pAlpha;
-        }
-
-        if (targetCurrentlyVisible && obj.visible) {
-          obj.matrix.decompose(tmpPos, tmpQuat, tmpScale);
-          var targetYaw = buildUprightQuaternion(tmpQuat, tmpQuat, this.smoothYaw);
-
-          if (!this.hasPose) {
-            this.smoothPos.copy(tmpPos);
-            this.smoothYaw = targetYaw;
-            this.smoothQuat.copy(tmpQuat);
-            this.smoothScale.copy(tmpScale);
-            this.hasPose = true;
-            this.saveLostReference();
-            this.applyMatrix(obj);
-            return;
-          }
-
-          // Zona morta perquè no tremoli si estàs quiet, i seguiment 6DoF net (X, Y, Z + Yaw vertical)
-          // quan t'ajups, fas un pas enrere o et mous de costat:
-          var dist = this.smoothPos.distanceTo(tmpPos);
-          var yawDiffDeg = THREE.MathUtils.radToDeg(Math.abs(targetYaw - this.smoothYaw));
-
-          var deadPos = isLocked ? 0.035 : 0.015;
-          var deadYaw = isLocked ? 1.8   : 0.6;
-
-          if (dist > deadPos) {
-            var posSpeed = Math.min(14, 5 + (dist - deadPos) * 35);
-            var posAlpha = 1 - Math.exp(-posSpeed * dt);
-            this.smoothPos.lerp(tmpPos, posAlpha);
-            this.smoothScale.lerp(tmpScale, posAlpha);
-          }
-
-          if (yawDiffDeg > deadYaw) {
-            var yawAlpha = 1 - Math.exp(-6 * dt);
-            this.smoothYaw += (targetYaw - this.smoothYaw) * yawAlpha;
-          }
-
-          // Reconstruïm sempre la rotació 100% vertical amb la inclinació real de gravetat
-          var curPitch = devicePitch.active ? devicePitch.smoothRad : 0;
-          pitchQuat.setFromAxisAngle(xAxis, curPitch);
-          yawQuat.setFromAxisAngle(yAxis, this.smoothYaw);
-          this.smoothQuat.copy(pitchQuat).multiply(yawQuat);
-
-          this.saveLostReference();
-          this.applyMatrix(obj);
-        } else if (this.hasPose && (anchorState === 'locked' || anchorState === 'settling')) {
-          // Si t'ajups molt a prop dels llibres de baix i el cartell surt per dalt de la pantalla:
-          // l'armari es queda totalment recte i puja suaument a pantalla al ritme que inclines el mòbil cap avall!
-          if (this.hasLostRef && devicePitch.active) {
-            var dPitch = devicePitch.smoothRad - this.lostRefPitch;
-            pitchQuat.setFromAxisAngle(xAxis, dPitch);
-            this.smoothPos.copy(this.lostRefPos).applyQuaternion(pitchQuat);
-
-            var curPitch2 = devicePitch.smoothRad;
-            pitchQuat.setFromAxisAngle(xAxis, curPitch2);
-            yawQuat.setFromAxisAngle(yAxis, this.lostRefYaw);
-            this.smoothQuat.copy(pitchQuat).multiply(yawQuat);
-          }
-          this.applyMatrix(obj);
-        }
-      },
-      tick: function (time, timeDelta) {
-        if (DEMO) return;
-        var obj = this.el.object3D;
-        var dt = Math.min((timeDelta || 16) / 1000, 0.1);
-
-        if (anchorState === 'scanning') {
-          if (targetCurrentlyVisible || obj.visible) {
-            targetCurrentlyVisible = true;
-            setAnchorState('settling');
-          } else {
-            return;
-          }
-        }
-
-        if (anchorState === 'locked') {
-          this.updateUpright6DoF(dt, true);
           return;
         }
 
-        this.updateUpright6DoF(dt, false);
+        // Zona morta + suavitzat: lent si el canvi és petit, ràpid si és gran
+        var err = this.worldPos.distanceTo(tmpPos) / tmpPos.length();
+        if (err > DEAD_POS) {
+          var posSpeed = Math.min(12, 2 + (err - DEAD_POS) * 150);
+          this.worldPos.lerp(tmpPos, 1 - Math.exp(-posSpeed * dt));
+        }
+        var ang = this.worldQuat.angleTo(tmpQuat);
+        if (ang > DEAD_ANG) {
+          var angSpeed = Math.min(10, 1.5 + (ang - DEAD_ANG) * 40);
+          this.worldQuat.slerp(tmpQuat, 1 - Math.exp(-angSpeed * dt));
+        }
+        this.scale.lerp(tmpScale, 1 - Math.exp(-4 * dt));
+      },
+      applyPose: function () {
+        var obj = this.el.object3D;
+        invDevQuat.copy(this.devQuat).invert();
+        tmpPos.copy(this.worldPos).applyQuaternion(invDevQuat);
+        tmpQuat.copy(invDevQuat).multiply(this.worldQuat);
+        obj.matrix.compose(tmpPos, tmpQuat, this.scale);
+        obj.matrixWorldNeedsUpdate = true;
+        obj.visible = true;
+      },
+      tick: function (time, timeDelta) {
+        if (DEMO) return;
+        var dt = Math.min((timeDelta || 16) / 1000, 0.1);
+        this.updateDeviceQuat(dt);
+
+        if (anchorState === 'scanning') {
+          if (!targetCurrentlyVisible) return;
+          setAnchorState('settling');
+        }
+
+        if (anchorState === 'settling') this.readMarker(time);
+        if (!this.hasPose) return;
+        this.applyPose();
+        if (anchorState === 'locked') return;
 
         var txt = $('hint-text');
-        var dot = $('hint-dot');
-
-        if (targetCurrentlyVisible && obj.visible) {
-          var check = evaluateFraming(obj);
+        var msg = "Apunta al cartell o prem Fixar ara";
+        if (targetCurrentlyVisible) {
+          var check = evaluateFraming(this.el.object3D);
           updateGuideVisual(true, check.ok);
-
-          if (txt && this.lastHintMsg !== check.msg) {
-            this.lastHintMsg = check.msg;
-            txt.textContent = check.msg;
-          }
-          if (dot) {
-            dot.classList.remove('locked');
-            dot.classList.add('warn');
-          }
-        } else {
-          if (txt && this.lastHintMsg !== "Apunta al cartell o prem Fixar ara") {
-            this.lastHintMsg = "Apunta al cartell o prem Fixar ara";
-            txt.textContent = this.lastHintMsg;
-          }
-          if (dot) { dot.classList.remove('locked'); dot.classList.add('warn'); }
+          msg = check.msg;
         }
-      },
-      tock: function () {
-        if (DEMO) return;
-        if (this.hasPose && (anchorState === 'locked' || anchorState === 'settling')) {
-          this.applyMatrix(this.el.object3D);
+        if (txt && this.lastHintMsg !== msg) {
+          this.lastHintMsg = msg;
+          txt.textContent = msg;
         }
       }
     });
@@ -786,9 +743,10 @@
 
     var arAttr = DEMO ? '' :
       'mindar-image="imageTargetSrc: ' + CFG.targetFile +
-      '; autoStart: false; uiLoading: no; uiScanning: no; uiError: no; warmupTolerance: 4; missTolerance: 15;"';
+      '; autoStart: false; uiLoading: no; uiScanning: no; uiError: no; warmupTolerance: 4; missTolerance: 15; filterMinCF: 0.0001; filterBeta: 10;"';
     var camAttr = DEMO ? 'position="0 0 12"' : 'position="0 0 0" look-controls="enabled: false"';
-    var rootAttr = DEMO ? '' : 'mindar-image-target="targetIndex: 0" sticky-target';
+    var rootAttr = DEMO ? '' : 'sticky-target';
+    var anchorHtml = DEMO ? '' : '<a-entity id="anchor" mindar-image-target="targetIndex: 0"></a-entity>';
 
     document.body.insertAdjacentHTML('afterbegin',
       '<a-scene id="scene" ' + arAttr + ' color-space="sRGB" renderer="colorManagement: true; alpha: true" ' +
@@ -798,11 +756,13 @@
           : '<a-camera ' + camAttr + ' cursor="fuse: false; rayOrigin: mouse" raycaster="far: 10000; objects: .clickable"></a-camera>') +
         '<a-entity light="type: ambient; intensity: 1.15"></a-entity>' +
         '<a-entity light="type: directional; intensity: 0.95" position="1 2 3"></a-entity>' +
+        anchorHtml +
         '<a-entity id="root" ' + rootAttr + '></a-entity>' +
       '</a-scene>');
 
     sceneEl = $('scene');
     rootEl = $('root');
+    anchorEl = $('anchor');
 
     if (DEMO) document.body.classList.add('demo-mode');
 
@@ -1353,6 +1313,8 @@
     hideSplashSmooth._t = setTimeout(function () { sp.classList.add('hidden'); }, 450);
   }
 
+  var CAMERA_ERROR_MSG = "No s'ha pogut obrir la càmera. Revisa els permisos del navegador (o obre l'enllaç amb Safari o Chrome) i recarrega la pàgina.";
+
   async function startAR() {
     if ($('splash-msg')) $('splash-msg').classList.add('hidden');
 
@@ -1362,7 +1324,7 @@
       return;
     }
 
-    requestGyroPermissionIfNeeded();
+    requestSensorPermissionIfNeeded();
 
     if (!window.AFRAME || !sceneEl) {
       showError("No s'ha carregat el motor 3D (A-Frame). Comprova la connexió a internet o prova la vista 3D sense càmera.");
@@ -1412,7 +1374,8 @@
     if ($('lock-now-btn')) {
       $('lock-now-btn').addEventListener('click', function (ev) {
         ev.stopPropagation();
-        if (anchorState !== 'locked') setAnchorState('locked');
+        var comp = rootEl && rootEl.components && rootEl.components['sticky-target'];
+        if (anchorState !== 'locked' && comp && comp.hasPose) setAnchorState('locked');
       });
     }
     if ($('rescan-btn')) {
@@ -1468,14 +1431,19 @@
       buildScene();
       buildCabinet();
 
-      if (!DEMO && rootEl) {
-        rootEl.addEventListener('targetFound', function () {
+      if (!DEMO && anchorEl) {
+        // MindAR no llança cap excepció si falla la càmera: emet 'arError'
+        sceneEl.addEventListener('arError', function (ev) {
+          console.error('Error de MindAR:', ev && ev.detail);
+          showError(CAMERA_ERROR_MSG);
+        });
+        anchorEl.addEventListener('targetFound', function () {
           targetCurrentlyVisible = true;
           if (anchorState === 'scanning') {
             setAnchorState('settling');
           }
         });
-        rootEl.addEventListener('targetLost', function () {
+        anchorEl.addEventListener('targetLost', function () {
           targetCurrentlyVisible = false;
         });
       }
