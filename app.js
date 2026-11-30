@@ -770,7 +770,6 @@
           if (self.owner) renderer.clearDepth();
         };
         this.el.setObject3D('mesh', this.mesh);
-        this.el.sceneEl.renderer.sortObjects = true;
       },
       bringToFront: function (root) {
         var copies = this.copies;
@@ -796,6 +795,8 @@
       },
       tick: function (time, timeDelta) {
         var current = viewerEl;
+        var renderer = this.el.sceneEl.renderer;
+        if (renderer) renderer.sortObjects = true; // cal per respectar renderOrder
         if (this.owner !== current) {
           this.copies.forEach(function (m) { m.dispose(); });
           this.copies.clear();
